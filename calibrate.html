@@ -1,0 +1,267 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OMR Kalibrasyon</title>
+<style>
+  body { font-family: system-ui, Arial, sans-serif; margin: 0; padding: 12px;
+         background: #0b1220; color: #eef4ff; }
+  h1 { font-size: 18px; }
+  input[type=file] { color: #eef4ff; }
+  canvas { max-width: 100%; border: 1px solid #334; margin-top: 10px; }
+  .panel { background: #121a2b; border-radius: 10px; padding: 12px; margin: 10px 0; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { padding: 4px 6px; border-bottom: 1px solid #223; text-align: center; }
+  .ok { color: #4ade80; }
+  .no { color: #94a3b8; }
+  .dup { color: #eab308; font-weight: bold; }
+  .row-dup { background: #422006; }
+  .err { color: #ef4444; font-weight: bold; }
+  #summary { font-size: 13px; line-height: 1.6; }
+  .slider-row { display: flex; align-items: center; gap: 10px; }
+  input[type=range] { flex: 1; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 6px;
+           background: #1e293b; font-size: 12px; }
+</style>
+</head>
+<body>
+
+<h1>OMR Kalibrasyon Aracı</h1>
+
+<div class="panel">
+  <p>Formun bir fotoğrafını yükleyin. Araç, form.html'deki koordinatlara göre
+     tüm baloncukların doluluk oranını hesaplar. Eşiği kaydırarak hangi
+     değerin doğru sonucu verdiğini gözle kontrol edin.</p>
+  <input type="file" id="file" accept="image/*">
+  <div class="slider-row" style="margin-top:10px">
+    <label>Eşik:</label>
+    <input type="range" id="thr" min="0.10" max="0.90" step="0.01" value="0.45">
+    <span id="thrVal" class="badge">0.45</span>
+  </div>
+  <div id="summary">Fotoğraf bekleniyor…</div>
+</div>
+
+<canvas id="preview" hidden></canvas>
+<div id="tables"></div>
+
+<script type="module">
+import {
+  toGrayscale, otsuThreshold, binarize,
+  connectedComponents, findMarkers, detectOrientation,
+  computeHomography, applyHomography
+} from './js/imageproc.js';
+
+const FORM_W_MM = 210, FORM_H_MM = 297;
+const PX_PER_MM = 4;
+const TARGET_W = FORM_W_MM * PX_PER_MM;
+const TARGET_H = FORM_H_MM * PX_PER_MM;
+
+const TARGET_MARKERS = [
+  { x: 17.5 * PX_PER_MM, y: 17.5 * PX_PER_MM },
+  { x: 192.5 * PX_PER_MM, y: 17.5 * PX_PER_MM },
+  { x: 17.5 * PX_PER_MM, y: 279.5 * PX_PER_MM },
+  { x: 192.5 * PX_PER_MM, y: 279.5 * PX_PER_MM }
+];
+
+const fileEl = document.getElementById('file');
+const canvas = document.getElementById('preview');
+const ctx = canvas.getContext('2d', { willReadFrequently: true });
+const thrSlider = document.getElementById('thr');
+const thrVal = document.getElementById('thrVal');
+const summary = document.getElementById('summary');
+const tables = document.getElementById('tables');
+
+let cached = null; // { gray, bin, width, height, H, markers, orientation }
+
+fileEl.addEventListener('change', async () => {
+  const f = fileEl.files[0];
+  if (!f) return;
+  const img = await loadImage(f);
+  // Önizleme için küçült (max 1600px)
+  const scale = Math.min(1, 1600 / Math.max(img.width, img.height));
+  canvas.width = Math.round(img.width * scale);
+  canvas.height = Math.round(img.height * scale);
+  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+
+  const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  const { width, height } = imageData;
+  const gray = toGrayscale(imageData);
+  const thr = otsuThreshold(gray);
+  const bin = binarize(gray, thr);
+
+  const comps = connectedComponents(bin, width, height);
+  const markers = findMarkers(comps, width, height);
+
+  if (!markers) {
+    summary.innerHTML = '<span class="err">Köşe işaretleri bulunamadı.</span> Formun tamamı kadrajda ve net mi?';
+    tables.innerHTML = '';
+    return;
+  }
+
+  const orientation = detectOrientation(markers, bin, width);
+  if (orientation !== 'OK') {
+    summary.innerHTML = `<span class="err">Yön hatalı: ${orientation}.</span> Formu doğru yönde yükleyin (daire sağ altta olmalı).`;
+    tables.innerHTML = '';
+    return;
+  }
+
+  const src = markers.map(m => ({ x: m.cx, y: m.cy }));
+  const H = computeHomography(src, TARGET_MARKERS);
+  if (!H) {
+    summary.innerHTML = '<span class="err">Homografi hesaplanamadı.</span>';
+    tables.innerHTML = '';
+    return;
+  }
+
+  cached = { gray, bin, width, height, H, markers, orientation };
+  render();
+});
+
+thrSlider.addEventListener('input', () => {
+  thrVal.textContent = Number(thrSlider.value).toFixed(2);
+  if (cached) render();
+});
+
+function loadImage(file) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = reject;
+    img.src = URL.createObjectURL(file);
+  });
+}
+
+// Baloncuk merkezleri (hedef piksel)
+function numCenter(row, val) {
+  return { x: (60 + val * 10) * PX_PER_MM, y: (62 + row * 8) * PX_PER_MM };
+}
+function ansCenter(q, opt) {
+  const col = Math.floor(q / 10), row = q % 10;
+  const startX = [25, 82.5, 140][col];
+  const startY = 145 + row * 13;
+  return { x: (startX + 6 + opt * 9) * PX_PER_MM, y: startY * PX_PER_MM };
+}
+
+// Hedef koordinattan kaynak görüntüye geri dönüş (ters homografi)
+function invert3x3(H) {
+  const [a, b, c, d, e, f, g, h, i] = H;
+  const A = e * i - f * h, B = -(d * i - f * g), C = d * h - e * g;
+  const D = -(b * i - c * h), E = a * i - c * g, F = -(a * h - b * g);
+  const G = b * f - c * e, Hh = -(a * f - c * d), I = a * e - b * d;
+  const det = a * A + b * B + c * C;
+  if (Math.abs(det) < 1e-12) return null;
+  return [A/det, D/det, G/det, B/det, E/det, Hh/det, C/det, F/det, I/det];
+}
+
+function fillAtSource(bin, W, H, sx, sy, radiusPx) {
+  let dark = 0, total = 0;
+  const r2 = radiusPx * radiusPx;
+  for (let y = Math.max(0, sy - radiusPx); y <= Math.min(H - 1, sy + radiusPx); y++) {
+    for (let x = Math.max(0, sx - radiusPx); x <= Math.min(W - 1, sx + radiusPx); x++) {
+      const dx = x - sx, dy = y - sy;
+      if (dx * dx + dy * dy <= r2) {
+        total++;
+        if (bin[y * W + x] === 1) dark++;
+      }
+    }
+  }
+  return total ? dark / total : 0;
+}
+
+function render() {
+  if (!cached) return;
+  const { bin, width, height, H } = cached;
+  const inv = invert3x3(H);
+  if (!inv) { summary.innerHTML = '<span class="err">Ters homografi alınamadı.</span>'; return; }
+
+  const thr = Number(thrSlider.value);
+  const bubbleR = Math.round(3.0 * PX_PER_MM); // ~12px hedef; kaynakta ölçek farklı olabilir
+
+  // Kaynak ölçeğine göre yarıçapı uyarla: hedefte 12px → kaynakta daha büyük/küçük olabilir
+  // Basit yaklaşım: ortalama marker arası mesafeye göre
+  const [m0, m1] = [cached.markers[0], cached.markers[1]];
+  const srcDist = Math.hypot(m1.cx - m0.cx, m1.cy - m0.cy);
+  const tgtDist = 175 * PX_PER_MM; // 192.5-17.5 = 175mm
+  const radiusSrc = Math.round(bubbleR * (srcDist / tgtDist));
+  const rSafe = Math.max(4, Math.min(40, radiusSrc));
+
+  // Öğrenci numarası
+  const digits = [];
+  const numRows = [];
+  for (let row = 0; row < 9; row++) {
+    const fills = [];
+    for (let val = 0; val < 10; val++) {
+      const c = numCenter(row, val);
+      const s = applyHomography(inv, c.x, c.y);
+      fills.push(fillAtSource(bin, width, height, Math.round(s.x), Math.round(s.y), rSafe));
+    }
+    const marked = fills.map((f, i) => f > thr ? i : -1).filter(i => i >= 0);
+    let status;
+    if (marked.length === 0) status = { text: 'BOŞ', cls: 'no' };
+    else if (marked.length === 1) { status = { text: String(marked[0]), cls: 'ok' }; digits.push(marked[0]); }
+    else { status = { text: 'MÜKERRER', cls: 'dup' }; digits.push(null); }
+    numRows.push({ row, fills, status, marked });
+  }
+
+  // Cevaplar
+  const OPT = ['A', 'B', 'C', 'D', 'E'];
+  const ansRows = [];
+  for (let q = 0; q < 25; q++) {
+    const fills = [];
+    for (let o = 0; o < 5; o++) {
+      const c = ansCenter(q, o);
+      const s = applyHomography(inv, c.x, c.y);
+      fills.push(fillAtSource(bin, width, height, Math.round(s.x), Math.round(s.y), rSafe));
+    }
+    const marked = fills.map((f, i) => f > thr ? i : -1).filter(i => i >= 0);
+    let status;
+    if (marked.length === 0) status = { text: 'BOŞ', cls: 'no' };
+    else if (marked.length === 1) status = { text: OPT[marked[0]], cls: 'ok' };
+    else status = { text: 'MÜKERRER', cls: 'dup' };
+    ansRows.push({ q, fills, status, marked });
+  }
+
+  // Özet
+  const filledNum = numRows.filter(r => r.marked.length === 1).length;
+  const filledAns = ansRows.filter(r => r.marked.length === 1).length;
+  const dupAns = ansRows.filter(r => r.marked.length > 1).length;
+  const blankAns = ansRows.filter(r => r.marked.length === 0).length;
+  const studentNo = digits.length === 9 ? digits.join('') : 'okunamadı';
+
+  summary.innerHTML = `
+    <div>Kaynak görüntü: <b>${width}×${height}</b> • Baloncuk yarıçapı (kaynak px): <b>${rSafe}</b></div>
+    <div>Öğrenci No: <b>${studentNo}</b> (${filledNum}/9 hane tek işaretli)</div>
+    <div>Cevaplar: <b>${filledAns}</b> tek işaretli • <b>${dupAns}</b> mükerrer • <b>${blankAns}</b> boş</div>
+    <div style="color:#94a3b8;font-size:12px">
+      Eşiği kaydırdıkça sonuçların tutarlı kalması gerekir.
+      İşaretli baloncukların doluluk oranı genelde 0.6–0.9; boşlar 0.0–0.2 arasındadır.
+    </div>
+  `;
+
+  // Tablolar
+  const numTable = buildTable('Öğrenci Numarası', numRows, 10, (i) => String(i));
+  const ansTable = buildTable('Cevaplar', ansRows.map(r => ({ ...r, label: r.q + 1 })), 5, (i) => OPT[i]);
+  tables.innerHTML = numTable + ansTable;
+}
+
+function buildTable(title, rows, colCount, colLabel) {
+  let html = `<div class="panel"><h3>${title}</h3><table><thead><tr><th>#</th>`;
+  for (let c = 0; c < colCount; c++) html += `<th>${colLabel(c)}</th>`;
+  html += `<th>Sonuç</th></tr></thead><tbody>`;
+  for (const r of rows) {
+    const isDup = r.marked.length > 1;
+    html += `<tr class="${isDup ? 'row-dup' : ''}"><td>${r.label ?? (r.row + 1)}</td>`;
+    for (let c = 0; c < colCount; c++) {
+      const f = r.fills[c];
+      const cls = f > Number(thrSlider.value) ? 'ok' : 'no';
+      html += `<td class="${cls}">${f.toFixed(2)}</td>`;
+    }
+    html += `<td class="${r.status.cls}">${r.status.text}</td></tr>`;
+  }
+  html += '</tbody></table></div>';
+  return html;
+}
+</script>
+</body>
+</html>

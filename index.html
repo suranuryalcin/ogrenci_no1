@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0b1220">
+  <title>OMR Optik Form Okuyucu</title>
+  <link rel="manifest" href="./manifest.json">
+  <link rel="stylesheet" href="./css/style.css">
+</head>
+<body>
+
+<div id="desktop-only" class="desktop-only">
+  <iframe src="./form.html" style="width:100%;height:80vh;border:0"></iframe>
+  <p class="desktop-msg">
+    Diğer işlemlerin yapılabilmesi için uygulamanın mobil cihazdan açılması gerekir.
+  </p>
+</div>
+
+<div id="mobile-app" class="mobile-app">
+  <header class="app-header">
+    <h1>OMR Optik Form Okuyucu</h1>
+    <label class="verify-toggle">
+      <input type="checkbox" id="threeStage" checked>
+      ÜÇ AŞAMALI DOĞRULAMA
+    </label>
+  </header>
+
+  <nav class="tabs">
+    <button data-tab="key" class="active">🔑 Anahtar</button>
+    <button data-tab="scan">🖨️ Öğrenci Tarama</button>
+    <button data-tab="results">📊 Sonuçlar</button>
+  </nav>
+
+  <main>
+    <section id="tab-key" class="tab active">
+      <button id="openKeyCam" class="btn primary">Kamerayı Aç</button>
+      <input type="file" id="keyPhoto" accept="image/*" capture="environment" hidden>
+      <button id="pickKeyPhoto" class="btn">Fotoğraf Seç</button>
+      <button id="deleteKey" class="btn danger">Anahtarı Sil</button>
+      <div id="keyDisplay"></div>
+    </section>
+
+    <section id="tab-scan" class="tab">
+      <div id="studentFormInfo"></div>
+      <button id="openScanCam" class="btn primary">Kamerayı Aç</button>
+      <input type="file" id="scanPhoto" accept="image/*" capture="environment" hidden>
+      <button id="pickScanPhoto" class="btn">Fotoğraf Seç</button>
+      <div id="scanResult"></div>
+    </section>
+
+    <section id="tab-results" class="tab">
+      <button id="exportCsv" class="btn primary">CSV İndir</button>
+      <button id="clearResults" class="btn danger">Sonuçları Sil</button>
+      <div id="resultsList"></div>
+    </section>
+  </main>
+
+  <video id="camera" playsinline muted hidden></video>
+  <canvas id="frame" hidden></canvas>
+</div>
+
+<script type="module" src="./js/app.js"></script>
+<script>
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('./sw.js').catch((err) => {
+        console.warn('[sw] Kayıt başarısız:', err);
+      });
+    });
+  }
+</script>
+</body>
+</html>
